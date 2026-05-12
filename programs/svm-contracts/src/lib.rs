@@ -3,7 +3,8 @@ use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
 mod constants;
 use constants::RewardClaimed;
 use constants::{
-    GlobalState, Quest, GLOBAL_STATE_SEED, GLOBAL_STATE_SPACE, QUEST_SPACE, REWARD_CLAIMED_SPACE,
+    GlobalState, Quest, GLOBAL_STATE_SEED, GLOBAL_STATE_SPACE, MAX_QUEST_ID_LENGTH,
+    MAX_SUPPORTED_TOKEN_MINTS, QUEST_SPACE, REWARD_CLAIMED_SPACE,
 };
 
 declare_id!("5cukA1JtwmSH7gboD3X3VGfgqQ4KE6sN5PPNctKLhhh8");
@@ -13,6 +14,18 @@ pub mod svm_contracts {
     use super::*;
 
     pub fn initialize(ctx: Context<Initialize>, supported_token_mints: Vec<Pubkey>) -> Result<()> {
+        // Bound the vector to what GLOBAL_STATE_SPACE actually reserves; otherwise
+        // serialization would overflow the account's allocated bytes.
+        require!(
+            supported_token_mints.len() <= MAX_SUPPORTED_TOKEN_MINTS,
+            CustomError::MaxSupportedTokensReached
+        );
+        // Reject the default Pubkey — it's the Solana analogue of address(0) and
+        // would silently whitelist "no mint".
+        for mint in supported_token_mints.iter() {
+            require!(*mint != Pubkey::default(), CustomError::InvalidAddress);
+        }
+
         let global_state = &mut ctx.accounts.global_state;
         global_state.owner = ctx.accounts.owner.key();
         global_state.paused = false;
@@ -38,6 +51,21 @@ pub mod svm_contracts {
                 .supported_token_mints
                 .contains(&ctx.accounts.token_mint.key()),
             CustomError::UnsupportedTokenMint
+        );
+
+        // Mirror QuestManager.sol input validation: amount/winners > 0, deadline in the future.
+        require!(amount > 0, CustomError::InvalidAmount);
+        require!(max_winners > 0, CustomError::InvalidMaxWinners);
+        let now = Clock::get()?.unix_timestamp;
+        require!(deadline > now, CustomError::InvalidDeadline);
+
+        // Quest.id is stored inside an account whose space was allocated as
+        // STRING_LENGTH_SIZE + MAX_QUEST_ID_LENGTH. A longer id would push the
+        // account's borsh-serialized payload past its rent allocation.
+        require!(!id.is_empty(), CustomError::InvalidQuestId);
+        require!(
+            id.len() <= MAX_QUEST_ID_LENGTH,
+            CustomError::InvalidQuestId
         );
 
         let quest = &mut ctx.accounts.quest;
@@ -81,29 +109,51 @@ pub mod svm_contracts {
     }
 
     pub fn cancel_quest(ctx: Context<CancelQuest>) -> Result<()> {
-        let quest = &mut ctx.accounts.quest;
-
-        require!(quest.is_active, CustomError::QuestNotActive);
+        // Mirror QuestManager.sol whenNotPaused on cancel.
         require!(
-            quest.creator == ctx.accounts.creator.key(),
+            !ctx.accounts.global_state.paused,
+            CustomError::ContractPaused
+        );
+
+        let quest = &mut ctx.accounts.quest;
+        require!(quest.is_active, CustomError::QuestNotActive);
+
+        // Match topUpQuest's "creator or admin" policy from QuestManager.sol so
+        // ops can cancel a misbehaving quest without coordinating with the creator.
+        let caller = ctx.accounts.creator.key();
+        require!(
+            caller == quest.creator || caller == ctx.accounts.global_state.owner,
             CustomError::UnauthorizedCancellation
         );
 
-        let signer_seeds: &[&[&[u8]]] = &[&[GLOBAL_STATE_SEED, &[ctx.bumps.global_state]]];
+        // Refund from bookkeeping, not raw escrow balance — this is what the EVM
+        // contract does and it protects against any accidental "extra" tokens
+        // sitting in the escrow ATA from being swept on cancel.
+        let refund_amount = quest
+            .amount
+            .checked_sub(quest.total_reward_distributed)
+            .ok_or(CustomError::ArithmeticOverflow)?;
 
-        // Transfer tokens back to creator
-        let transfer_ctx = CpiContext::new_with_signer(
-            ctx.accounts.token_program.to_account_info(),
-            Transfer {
-                from: ctx.accounts.escrow_account.to_account_info(),
-                to: ctx.accounts.creator_token_account.to_account_info(),
-                authority: ctx.accounts.global_state.to_account_info(),
-            },
-            signer_seeds,
-        );
-        token::transfer(transfer_ctx, ctx.accounts.escrow_account.amount)?;
-
+        // Close out the quest BEFORE transferring (CEI). Setting amount equal to
+        // total_reward_distributed also blocks a follow-up claim_remaining_reward
+        // from ever computing a non-zero remainder against this quest.
         quest.is_active = false;
+        quest.amount = quest.total_reward_distributed;
+
+        if refund_amount > 0 {
+            let signer_seeds: &[&[&[u8]]] = &[&[GLOBAL_STATE_SEED, &[ctx.bumps.global_state]]];
+            let transfer_ctx = CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.escrow_account.to_account_info(),
+                    to: ctx.accounts.creator_token_account.to_account_info(),
+                    authority: ctx.accounts.global_state.to_account_info(),
+                },
+                signer_seeds,
+            );
+            token::transfer(transfer_ctx, refund_amount)?;
+        }
+
         Ok(())
     }
 
@@ -126,6 +176,15 @@ pub mod svm_contracts {
 
         let global_state = &mut ctx.accounts.global_state;
         let token_mint = ctx.accounts.token_mint.key();
+
+        // Solana-specific: GLOBAL_STATE_SPACE only reserves room for
+        // MAX_SUPPORTED_TOKEN_MINTS pubkeys. Without this gate a push beyond the
+        // budget would either re-alloc unexpectedly or fail at serialization.
+        require!(
+            global_state.supported_token_mints.len() < MAX_SUPPORTED_TOKEN_MINTS,
+            CustomError::MaxSupportedTokensReached
+        );
+        require!(token_mint != Pubkey::default(), CustomError::InvalidAddress);
 
         require!(
             !global_state.supported_token_mints.contains(&token_mint),
@@ -187,6 +246,9 @@ pub mod svm_contracts {
             ctx.accounts.current_owner.key() == ctx.accounts.global_state.owner,
             CustomError::UnauthorizedRewardAction
         );
+        // Reject the default Pubkey — handing ownership to it would brick every
+        // owner-gated instruction (cf. OZ Ownable rejecting address(0)).
+        require!(new_owner != Pubkey::default(), CustomError::InvalidAddress);
 
         let global_state = &mut ctx.accounts.global_state;
         global_state.owner = new_owner;
@@ -203,10 +265,19 @@ pub mod svm_contracts {
             CustomError::UnauthorizedRewardAction
         );
 
+        // Don't let a zero-amount call burn a winner slot or create an empty
+        // reward_claimed PDA (matches QuestManager.sol totalRewardAmount > 0).
+        require!(reward_amount > 0, CustomError::InvalidAmount);
+
         let quest = &mut ctx.accounts.quest;
         require!(quest.is_active, CustomError::QuestNotActive);
+        // Use checked_add against u64 overflow before comparing to quest.amount.
+        let new_distributed = quest
+            .total_reward_distributed
+            .checked_add(reward_amount)
+            .ok_or(CustomError::ArithmeticOverflow)?;
         require!(
-            quest.total_reward_distributed + reward_amount <= quest.amount,
+            new_distributed <= quest.amount,
             CustomError::InsufficientRewardBalance
         );
         require!(
@@ -230,9 +301,12 @@ pub mod svm_contracts {
         let reward_claimed_pda = &mut ctx.accounts.reward_claimed;
         require!(!reward_claimed_pda.claimed, CustomError::AlreadyRewarded);
 
-        // Update quest state
-        quest.total_reward_distributed += reward_amount;
-        quest.total_winners += 1;
+        // Update quest state (checked arithmetic, computed above).
+        quest.total_reward_distributed = new_distributed;
+        quest.total_winners = quest
+            .total_winners
+            .checked_add(1)
+            .ok_or(CustomError::ArithmeticOverflow)?;
 
         // Initialize reward claimed account
         // Note: quest.id is String, but RewardClaimed.quest stores Pubkey for consistency
@@ -275,15 +349,26 @@ pub mod svm_contracts {
         // Quest must be inactive (ended)
         require!(!quest.is_active, CustomError::QuestNotActive);
 
-        // Must wait 1 week after quest deadline (7 days = 604800 seconds)
+        // Must wait 1 week after quest deadline (7 days = 604800 seconds).
+        // checked_add against an attacker-controlled deadline value to avoid
+        // wraparound in i64 arithmetic.
         let current_timestamp = Clock::get()?.unix_timestamp;
+        let unlock_at = quest
+            .deadline
+            .checked_add(604800)
+            .ok_or(CustomError::ArithmeticOverflow)?;
         require!(
-            current_timestamp >= quest.deadline + 604800,
+            current_timestamp >= unlock_at,
             CustomError::WithdrawalTooEarly
         );
 
-        // Calculate remaining unclaimed amount
-        let remaining_amount = quest.amount - quest.total_reward_distributed;
+        // Calculate remaining unclaimed amount with checked_sub (defensive: a
+        // cancelled quest now zeroes this out, so this is also our second line
+        // of defence against a post-cancel double-withdraw).
+        let remaining_amount = quest
+            .amount
+            .checked_sub(quest.total_reward_distributed)
+            .ok_or(CustomError::ArithmeticOverflow)?;
         require!(remaining_amount > 0, CustomError::NoTokensToWithdraw);
 
         // Update the quest to prevent double claiming by setting amount to distributed amount
@@ -348,6 +433,20 @@ pub enum CustomError {
     WithdrawalTooEarly,
     #[msg("Missing associated token account (ATA) for the provided owner/mint. Please create the ATA before sending rewards.")]
     MissingAssociatedTokenAccount,
+    #[msg("Amount must be greater than zero")]
+    InvalidAmount,
+    #[msg("Deadline must be in the future")]
+    InvalidDeadline,
+    #[msg("Max winners must be greater than zero")]
+    InvalidMaxWinners,
+    #[msg("Quest id is empty or exceeds the maximum allowed length")]
+    InvalidQuestId,
+    #[msg("Cannot exceed the maximum number of supported token mints")]
+    MaxSupportedTokensReached,
+    #[msg("Address cannot be the default/zero Pubkey")]
+    InvalidAddress,
+    #[msg("Arithmetic overflow or underflow")]
+    ArithmeticOverflow,
 }
 
 #[derive(Accounts)]
@@ -410,6 +509,8 @@ pub struct GetAllQuests<'info> {
 
 #[derive(Accounts)]
 pub struct CancelQuest<'info> {
+    // `creator` is the transaction signer; with the new policy it may be either
+    // the quest creator or the global owner. The body verifies which.
     #[account(mut)]
     pub creator: Signer<'info>,
     #[account(
@@ -426,10 +527,12 @@ pub struct CancelQuest<'info> {
         constraint = escrow_account.owner == global_state.key()
     )]
     pub escrow_account: Account<'info, TokenAccount>,
+    // Refund destination is pinned to the quest creator's ATA regardless of
+    // who signs — matches QuestManager.sol which always sends to q.creator.
     #[account(
         mut,
         constraint = creator_token_account.mint == quest.token_mint,
-        constraint = creator_token_account.owner == creator.key()
+        constraint = creator_token_account.owner == quest.creator
     )]
     pub creator_token_account: Account<'info, TokenAccount>,
     pub token_program: Program<'info, Token>,
