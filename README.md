@@ -2,6 +2,18 @@
 
 A Solana program built with Anchor that enables users to create quests with token rewards. The system allows quest creators to deposit tokens into escrow accounts and distribute rewards to winners through a secure, decentralized mechanism.
 
+## Part of Dopamyn
+
+This program is the Solana settlement layer of [Dopamyn](https://www.dopamyn.ai), a growth platform for community outreach. Brands fund a campaign in USDC, creators do the outreach (DMs, replies, posts), Dopamyn's AI verifies each action, and the program pays out only verified work.
+
+The same `QuestManager` runs on other chains, so a brand can fund a campaign where its community lives:
+
+| Chain | Repo |
+| --- | --- |
+| Solana | this repo (mainnet program `5cukA1JtwmSH7gboD3X3VGfgqQ4KE6sN5PPNctKLhhh8`) |
+| Base | [dopamyn-base-contract](https://github.com/Dopamyn/dopamyn-base-contract) |
+| Arbitrum | [dopamyn-arb-contract](https://github.com/Dopamyn/dopamyn-arb-contract) |
+
 ## Quick Start
 
 ### Prerequisites
@@ -34,8 +46,8 @@ npm install -g yarn
 1. Clone and install dependencies
 
 ```bash
-git clone <repository-url>
-cd svm-contracts
+git clone https://github.com/Dopamyn/dopamyn-solana-contract.git
+cd dopamyn-solana-contract
 yarn install
 ```
 
